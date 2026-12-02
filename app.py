@@ -35,6 +35,7 @@ from PySide6.QtGui import (
     QColor,
     QGuiApplication,
     QIcon,
+    QImage,
     QImageReader,
     QPainter,
     QPainterPath,
@@ -933,6 +934,11 @@ class MainWindow(QWidget):
         self.footer_hint.setObjectName("Hint")
         footer.addWidget(self.footer_hint)
         footer.addStretch(1)
+        self.black_btn = QPushButton("纯黑背景")
+        self.black_btn.setObjectName("Secondary")
+        self.black_btn.setCursor(Qt.PointingHandCursor)
+        self.black_btn.setToolTip("一键使用纯黑图片，不需要自己找图")
+        self.black_btn.clicked.connect(self.use_black_preset)
         self.preview_btn = QPushButton("预览")
         self.preview_btn.setObjectName("Secondary")
         self.preview_btn.setCursor(Qt.PointingHandCursor)
@@ -941,6 +947,7 @@ class MainWindow(QWidget):
         self.pick_btn.setObjectName("Primary")
         self.pick_btn.setCursor(Qt.PointingHandCursor)
         self.pick_btn.clicked.connect(self.choose_image)
+        footer.addWidget(self.black_btn)
         footer.addWidget(self.preview_btn)
         footer.addWidget(self.pick_btn)
         root.addLayout(footer)
@@ -994,6 +1001,15 @@ class MainWindow(QWidget):
         )
         if path:
             self.set_image(path)
+
+    def use_black_preset(self) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        target = CONFIG_DIR / "black.png"
+        if not target.exists():
+            image = QImage(256, 256, QImage.Format_RGB32)
+            image.fill(QColor(0, 0, 0))
+            image.save(str(target), "PNG")
+        self.set_image(str(target))
 
     def set_image(self, path: str) -> None:
         reader = QImageReader(path)
