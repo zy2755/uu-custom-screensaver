@@ -17,6 +17,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -958,14 +959,15 @@ class MainWindow(QWidget):
         tray = QSystemTrayIcon(make_app_icon(), self)
         tray.setToolTip(APP_NAME)
         menu = QMenu()
+        menu.aboutToShow.connect(self._mark_tray_menu_shown)
         act_show = QAction("打开面板", self)
-        act_show.triggered.connect(self.show_panel)
+        act_show.triggered.connect(lambda: self._run_tray_action(self.show_panel))
         act_preview = QAction("预览（点屏幕退出）", self)
-        act_preview.triggered.connect(self.preview)
+        act_preview.triggered.connect(lambda: self._run_tray_action(self.preview))
         act_toggle = QAction("暂停 / 启用替换", self)
-        act_toggle.triggered.connect(self.toggle_enabled)
+        act_toggle.triggered.connect(lambda: self._run_tray_action(self.toggle_enabled))
         act_quit = QAction("退出", self)
-        act_quit.triggered.connect(self.quit_app)
+        act_quit.triggered.connect(lambda: self._run_tray_action(self.quit_app))
         menu.addAction(act_show)
         menu.addAction(act_preview)
         menu.addAction(act_toggle)
@@ -979,6 +981,15 @@ class MainWindow(QWidget):
         )
         tray.show()
         return tray
+
+    def _mark_tray_menu_shown(self) -> None:
+        self._tray_menu_shown_at = time.monotonic()
+
+    def _run_tray_action(self, handler) -> None:
+        # 托盘菜单在光标处弹出，右键连点或手抖会误触菜单项，弹出后短暂忽略
+        if time.monotonic() - getattr(self, "_tray_menu_shown_at", 0.0) < 0.35:
+            return
+        handler()
 
     def _load_into_ui(self) -> None:
         self.drop_area.set_image(self.cfg.get("image", ""))
