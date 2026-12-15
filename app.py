@@ -30,14 +30,30 @@ except Exception:  # noqa: BLE001
     except Exception:  # noqa: BLE001
         pass
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    Property,
+    QEvent,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+    QEasingCurve,
+)
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QFont,
+    QFontMetrics,
     QGuiApplication,
     QIcon,
     QImage,
     QImageReader,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -49,6 +65,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -583,7 +600,164 @@ class OverlayManager(QObject):
             window.keep_topmost()
 
 
+# ---------------------------------------------------------------- Win11 窗口效果
+EMERALD = "#34D399"
+BLUE = "#60A5FA"
+VIOLET = "#A78BFA"
+CYAN = "#22D3EE"
+AMBER = "#FBBF24"
+RED = "#F87171"
+TEAL = "#5EEAD4"
+SLATE = "#94A3B8"
+INK = "#11141A"
+
+FIT_ITEMS = (
+    ("cover", "填满裁切", EMERALD, "裁切边缘，铺满全屏"),
+    ("contain", "完整显示", BLUE, "完整画面，两侧留黑边"),
+    ("stretch", "拉伸铺满", VIOLET, "拉伸变形，铺满全屏"),
+)
+
+
+class ACCENT_POLICY(ctypes.Structure):
+    _fields_ = [
+        ("AccentState", wt.DWORD),
+        ("AccentFlags", wt.DWORD),
+        ("GradientColor", wt.DWORD),
+        ("AnimationId", wt.DWORD),
+    ]
+
+
+class WINCOMPATTRDATA(ctypes.Structure):
+    _fields_ = [
+        ("Attribute", wt.DWORD),
+        ("pvData", ctypes.c_void_p),
+        ("cbData", ctypes.c_size_t),
+    ]
+
+
+class DWM_BLURBEHIND(ctypes.Structure):
+    _fields_ = [
+        ("dwFlags", wt.DWORD),
+        ("fEnable", wt.BOOL),
+        ("hRgnBlur", wt.HANDLE),
+        ("fTransitionOnMaximized", wt.BOOL),
+    ]
+
+
+class MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+user32.SetWindowCompositionAttribute.argtypes = [wt.HWND, ctypes.POINTER(WINCOMPATTRDATA)]
+user32.SetWindowCompositionAttribute.restype = wt.BOOL
+dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+dwmapi.DwmSetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wt.HWND, ctypes.POINTER(MARGINS)]
+dwmapi.DwmEnableBlurBehindWindow.argtypes = [wt.HWND, ctypes.POINTER(DWM_BLURBEHIND)]
+
+
+def apply_window_chrome(hwnd: int) -> bool:
+    """亚克力模糊 + 圆角 + DWM 阴影；不支持时返回 False，退化为实心深色。"""
+    try:
+        value = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(
+            wt.HWND(hwnd), 20, ctypes.byref(value), 4
+        )  # DWMWA_USE_IMMERSIVE_DARK_MODE
+        win11 = sys.getwindowsversion().build >= 22000
+        if win11:
+            corner = ctypes.c_int(2)  # DWMWCP_ROUND
+            dwmapi.DwmSetWindowAttribute(
+                wt.HWND(hwnd), 33, ctypes.byref(corner), 4
+            )
+        blur = DWM_BLURBEHIND(1, True, None, False)
+        dwmapi.DwmEnableBlurBehindWindow(wt.HWND(hwnd), ctypes.byref(blur))
+        # 暗色 tint RGBA(13,16,22,0xC0)，DWORD 按 ABGR 排列
+        tint = (0xC0 << 24) | (22 << 16) | (16 << 8) | 13
+        accent = ACCENT_POLICY(4, 0x20 | 0x40 | 0x80 | 0x100, tint, 0)
+        data = WINCOMPATTRDATA(
+            19, ctypes.cast(ctypes.byref(accent), ctypes.c_void_p), ctypes.sizeof(accent)
+        )
+        ok = bool(user32.SetWindowCompositionAttribute(wt.HWND(hwnd), ctypes.byref(data)))
+        if ok and win11:
+            margins = MARGINS(-1, -1, -1, -1)
+            dwmapi.DwmExtendFrameIntoClientArea(wt.HWND(hwnd), ctypes.byref(margins))
+        return ok
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # ---------------------------------------------------------------- 界面组件
+class StatusChip(QWidget):
+    """标题行右侧的状态胶囊：色点 + 文字。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._color = QColor(SLATE)
+        self._text = "等待屏保"
+        font = QFont()
+        font.setPixelSize(10)
+        self.setFont(font)
+        self.setFixedHeight(18)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_state(self, color: str, text: str) -> None:
+        self._color = QColor(color)
+        self._text = text
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        fm = QFontMetrics(self.font())
+        return QSize(7 + 5 + 5 + fm.horizontalAdvance(self._text) + 8, 18)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 0x14))
+        painter.drawRoundedRect(QRectF(self.rect()), 8, 8)
+        cy = self.height() / 2
+        painter.setBrush(self._color)
+        painter.drawEllipse(QRectF(7, cy - 2.5, 5, 5))
+        painter.setPen(QColor(0xB3, 0xCB, 0xD5, 0xE1))
+        painter.drawText(QRectF(17, 0, self.width() - 24, self.height()),
+                         Qt.AlignVCenter | Qt.AlignLeft, self._text)
+        painter.end()
+
+
+class TitleBar(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(30)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 0, 0, 0)
+        layout.setSpacing(6)
+        title = QLabel("UU 自定义屏保")
+        title.setObjectName("PanelTitle")
+        layout.addWidget(title)
+        layout.addStretch(1)
+        self.chip = StatusChip()
+        layout.addWidget(self.chip)
+        layout.addSpacing(2)
+        self.min_btn = QPushButton("–")
+        self.min_btn.setObjectName("WinBtn")
+        self.min_btn.setFixedSize(26, 22)
+        self.min_btn.setCursor(Qt.PointingHandCursor)
+        self.min_btn.setToolTip("最小化")
+        layout.addWidget(self.min_btn)
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setObjectName("WinCloseBtn")
+        self.close_btn.setFixedSize(26, 22)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.setToolTip("关闭到托盘")
+        layout.addWidget(self.close_btn)
+
+
 class ImageDropArea(QFrame):
     clicked = Signal()
     fileDropped = Signal(str)
@@ -593,15 +767,20 @@ class ImageDropArea(QFrame):
         self.setObjectName("DropArea")
         self.setAcceptDrops(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumSize(300, 170)
+        self.setFixedHeight(178)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._pixmap = QPixmap()
         self._hover = False
         self._file_name = ""
+        self._res_text = ""
 
     def set_image(self, path: str) -> None:
         self._pixmap = QPixmap(path) if path and Path(path).exists() else QPixmap()
         self._file_name = Path(path).name if path else ""
+        if not self._pixmap.isNull():
+            self._res_text = f"{self._pixmap.width()}×{self._pixmap.height()}"
+        else:
+            self._res_text = ""
         self.update()
 
     def has_image(self) -> bool:
@@ -628,11 +807,20 @@ class ImageDropArea(QFrame):
                 if url.toLocalFile().lower().endswith(
                     (".jpg", ".jpeg", ".png", ".webp", ".bmp")
                 ):
+                    self._hover = True
+                    self.update()
                     event.acceptProposedAction()
                     return
         event.ignore()
 
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
         for url in event.mimeData().urls():
             path = url.toLocalFile()
             if path:
@@ -644,110 +832,303 @@ class ImageDropArea(QFrame):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        rect = self.rect().adjusted(1, 1, -1, -1)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
-        path.addRoundedRect(rect, 14, 14)
+        path.addRoundedRect(rect, 9, 9)
         painter.setClipPath(path)
-        painter.fillRect(rect, QColor("#101218"))
+        painter.fillPath(
+            path, QColor(255, 255, 255, 0x14 if self._hover else 0x0F)
+        )
 
         if not self._pixmap.isNull():
             scaled = self._pixmap.scaled(
-                rect.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+                self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
             )
-            x = rect.x() + (rect.width() - scaled.width()) // 2
-            y = rect.y() + (rect.height() - scaled.height()) // 2
+            x = (self.width() - scaled.width()) // 2
+            y = (self.height() - scaled.height()) // 2
             painter.drawPixmap(x, y, scaled)
-            # 底部渐变条 + 文件名
-            grad = QPainterPath()
-            grad.addRect(rect.x(), rect.bottom() - 42, rect.width(), 42)
-            painter.fillPath(grad, QColor(0, 0, 0, 150))
-            painter.setPen(QColor("#FFFFFF"))
-            font = painter.font()
-            font.setPointSize(9)
+            scrim = QLinearGradient(0, self.height() - 40, 0, self.height())
+            scrim.setColorAt(0, QColor(0, 0, 0, 0))
+            scrim.setColorAt(1, QColor(0, 0, 0, 175))
+            painter.fillRect(QRectF(0, self.height() - 40, self.width(), 40), scrim)
+            font = QFont()
+            font.setPixelSize(10)
             painter.setFont(font)
-            painter.drawText(
-                QRect(rect.x() + 12, rect.bottom() - 34, rect.width() - 24, 26),
-                Qt.AlignVCenter | Qt.AlignLeft,
-                self._file_name,
-            )
+            painter.setPen(QColor(0xF2, 0xFF, 0xFF, 0xFF))
+            fm = QFontMetrics(font)
+            name = fm.elidedText(self._file_name, Qt.ElideMiddle, self.width() - 100)
+            painter.drawText(QRectF(10, self.height() - 26, self.width() - 100, 18),
+                             Qt.AlignVCenter | Qt.AlignLeft, name)
+            painter.setPen(QColor(0xB3, 0xCB, 0xD5, 0xE1))
+            painter.drawText(QRectF(self.width() - 88, self.height() - 26, 78, 18),
+                             Qt.AlignVCenter | Qt.AlignRight, self._res_text)
         else:
-            pen = QPen(QColor("#3A4150"))
-            pen.setWidth(1)
-            pen.setStyle(Qt.DashLine)
+            cx, cy = self.width() / 2, self.height() / 2 - 24
+            pen = QPen(QColor(0x80, 0xCB, 0xD5, 0xE1))
+            pen.setWidthF(1.6)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
             painter.setPen(pen)
-            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 13, 13)
-            painter.setPen(QColor("#FF6B9D" if self._hover else "#9AA3B2"))
-            font = painter.font()
-            font.setPointSize(11)
-            font.setBold(True)
+            painter.setBrush(Qt.NoBrush)
+            mountain = QPainterPath()
+            mountain.moveTo(cx - 22, cy + 12)
+            mountain.lineTo(cx - 6, cy - 8)
+            mountain.lineTo(cx + 3, cy + 3)
+            mountain.lineTo(cx + 10, cy - 5)
+            mountain.lineTo(cx + 22, cy + 12)
+            painter.drawPath(mountain)
+            painter.drawEllipse(QRectF(cx + 8, cy - 16, 9, 9))
+            font = QFont()
+            font.setPixelSize(12)
+            font.setWeight(QFont.DemiBold)
             painter.setFont(font)
-            painter.drawText(
-                rect.adjusted(0, -18, 0, -18), Qt.AlignCenter, "点击选择屏保图片"
-            )
-            font.setPointSize(8)
-            font.setBold(False)
+            painter.setPen(QColor(0xA6, 0xE2, 0xE8, 0xF0))
+            painter.drawText(QRectF(0, cy + 22, self.width(), 20),
+                             Qt.AlignCenter, "点击选择屏保图片")
+            font.setPixelSize(10)
+            font.setWeight(QFont.Normal)
             painter.setFont(font)
-            painter.setPen(QColor("#6B7484"))
-            painter.drawText(
-                rect.adjusted(0, 18, 0, 18),
-                Qt.AlignCenter,
-                "支持 JPG / PNG / WEBP，也可以直接拖进来",
-            )
+            painter.setPen(QColor(0x80, 0xCB, 0xD5, 0xE1))
+            painter.drawText(QRectF(0, cy + 42, self.width(), 16),
+                             Qt.AlignCenter, "支持拖拽 JPG / PNG / WEBP")
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(255, 255, 255, 0x1A if self._hover else 0x0D), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect, 9, 9)
         painter.end()
 
 
-class ToggleSwitch(QAbstractButton):
-    """自绘开关，避免原生 checkbox 的样式限制。"""
+class MiniSwitch(QAbstractButton):
+    """30×16 迷你开关，滑块带 140ms 缓动。"""
 
-    def __init__(self, text: str, parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setText(text)
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(30)
+        self.setFixedSize(30, 16)
+        self._knob_x = 0.0
+        self._anim = QPropertyAnimation(self, b"knobX", self)
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.toggled.connect(self._animate)
 
-    def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(240, 30)
+    def _get_knob_x(self) -> float:
+        return self._knob_x
+
+    def _set_knob_x(self, value: float) -> None:
+        self._knob_x = value
+        self.update()
+
+    knobX = Property(float, _get_knob_x, _set_knob_x)
+
+    def _animate(self, checked: bool) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._knob_x)
+        self._anim.setEndValue(14.0 if checked else 0.0)
+        self._anim.start()
+
+    def sync(self, checked: bool) -> None:
+        self.blockSignals(True)
+        self.setChecked(checked)
+        self.blockSignals(False)
+        self._anim.stop()
+        self._knob_x = 14.0 if checked else 0.0
+        self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        track = QRect(0, (self.height() - 24) // 2, 44, 24)
-        painter.setBrush(QColor("#FF6B9D") if self.isChecked() else QColor("#2A3042"))
-        painter.drawRoundedRect(track, 12, 12)
-        knob_r = 8
-        cx = track.right() - 12 if self.isChecked() else track.left() + 12
-        painter.setBrush(QColor("#FFFFFF"))
-        painter.drawEllipse(QPoint(int(cx), track.center().y()), knob_r, knob_r)
-        painter.setPen(QColor("#D8DDEA"))
-        painter.setFont(self.font())
-        painter.drawText(
-            QRect(56, 0, self.width() - 56, self.height()),
-            Qt.AlignVCenter | Qt.AlignLeft,
-            self.text(),
-        )
+        painter.setBrush(QColor(EMERALD) if self.isChecked() else QColor(255, 255, 255, 0x33))
+        painter.drawRoundedRect(QRectF(0, 0, 30, 16), 8, 8)
+        painter.setBrush(QColor(INK) if self.isChecked() else QColor("#E5E7EB"))
+        painter.drawEllipse(QRectF(2.5 + self._knob_x, 2.5, 11, 11))
         painter.end()
 
 
-class SectionCard(QFrame):
+class SegControl(QWidget):
+    """分段控件：轨道 + 彩色滑块（140ms 缓动）+ 透明按钮。"""
+
+    currentChanged = Signal(str)
+
+    def __init__(self, items, parent=None):
+        super().__init__(parent)
+        self._items = list(items)
+        self._index = 0
+        self._x = 3.0
+        self.setFixedHeight(34)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons = {}
+        for key, label, _color, _desc in self._items:
+            btn = QPushButton(label, self)
+            btn.setObjectName("SegBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            self._group.addButton(btn)
+            self._buttons[key] = btn
+            btn.clicked.connect(lambda _c=False, k=key: self.set_current(k))
+        self._anim = QPropertyAnimation(self, b"indicatorX", self)
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._buttons[self._items[0][0]].setChecked(True)
+
+    def _get_x(self) -> float:
+        return self._x
+
+    def _set_x(self, value: float) -> None:
+        self._x = value
+        self.update()
+
+    indicatorX = Property(float, _get_x, _set_x)
+
+    def _seg_width(self) -> float:
+        return (self.width() - 6) / len(self._items)
+
+    def _target_x(self, index: int) -> float:
+        return 3 + index * self._seg_width()
+
+    def set_current(self, key: str, animate: bool = True) -> None:
+        index = next(i for i, item in enumerate(self._items) if item[0] == key)
+        changed = index != self._index
+        self._index = index
+        self._buttons[key].setChecked(True)
+        self._anim.stop()
+        if animate and changed:
+            self._anim.setStartValue(self._x)
+            self._anim.setEndValue(self._target_x(index))
+            self._anim.start()
+        else:
+            self._x = self._target_x(index)
+            self.update()
+        if changed:
+            self.currentChanged.emit(key)
+
+    def current(self) -> str:
+        return self._items[self._index][0]
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        seg_w = self._seg_width()
+        for i, (key, _label, _color, _desc) in enumerate(self._items):
+            self._buttons[key].setGeometry(int(3 + i * seg_w), 3, int(seg_w), 28)
+        self._x = self._target_x(self._index)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 0x12))
+        painter.drawRoundedRect(QRectF(self.rect()), 9, 9)
+        color = QColor(self._items[self._index][2])
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRectF(self._x, 3, self._seg_width(), 28), 7, 7)
+        painter.end()
+
+
+class ThinBar(QWidget):
+    """3px 细进度条，填充比例带缓动。"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setObjectName("Card")
+        self.setFixedHeight(3)
+        self._frac = 0.0
+        self._color = QColor(TEAL)
+        self._anim = QPropertyAnimation(self, b"frac", self)
+        self._anim.setDuration(220)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+
+    def _get_frac(self) -> float:
+        return self._frac
+
+    def _set_frac(self, value: float) -> None:
+        self._frac = value
+        self.update()
+
+    frac = Property(float, _get_frac, _set_frac)
+
+    def set_value(self, frac: float, color: str, animate: bool = True) -> None:
+        self._color = QColor(color)
+        self._anim.stop()
+        if animate:
+            self._anim.setStartValue(self._frac)
+            self._anim.setEndValue(max(0.0, min(1.0, frac)))
+            self._anim.start()
+        else:
+            self._frac = max(0.0, min(1.0, frac))
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 0x14))
+        painter.drawRoundedRect(QRectF(self.rect()), 1.5, 1.5)
+        if self._frac > 0.01:
+            painter.setBrush(self._color)
+            painter.drawRoundedRect(
+                QRectF(0, 0, self.width() * self._frac, 3), 1.5, 1.5
+            )
+        painter.end()
 
 
-class StatusPill(QLabel):
-    def __init__(self, parent=None):
+class MetricTile(QFrame):
+    """指标卡片：小标签 + 大数字 + 细进度条 + 副文案。"""
+
+    def __init__(self, label: str, parent=None):
         super().__init__(parent)
-        self.setObjectName("StatusPill")
-        self.set_state("idle", "等待隐私屏保…")
+        self.setObjectName("Tile")
+        self.setFixedHeight(84)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 9)
+        layout.setSpacing(0)
+        self._label = QLabel(label)
+        self._label.setObjectName("TileLabel")
+        layout.addWidget(self._label)
+        value_row = QHBoxLayout()
+        value_row.setSpacing(3)
+        value_row.setContentsMargins(0, 1, 0, 0)
+        self._value = QLabel("—")
+        self._value.setObjectName("TileValue")
+        value_row.addWidget(self._value)
+        self._unit = QLabel("")
+        self._unit.setObjectName("TileUnit")
+        self._unit.setAlignment(Qt.AlignBottom)
+        value_row.addWidget(self._unit)
+        value_row.addStretch(1)
+        layout.addLayout(value_row)
+        self.bar = ThinBar()
+        layout.addSpacing(6)
+        layout.addWidget(self.bar)
+        self._sub = QLabel("")
+        self._sub.setObjectName("TileSub")
+        layout.addSpacing(6)
+        layout.addWidget(self._sub)
 
-    def set_state(self, state: str, text: str) -> None:
-        self.setProperty("state", state)
-        self.setText("● " + text)
-        self.style().unpolish(self)
-        self.style().polish(self)
+    def set_value(self, value: str, unit: str = "", sub: str = "",
+                  frac: float = 0.0, color: str = TEAL,
+                  value_color: str = "", animate: bool = True) -> None:
+        self._value.setText(value)
+        if value_color:
+            self._value.setStyleSheet(f"color: {value_color};")
+        else:
+            self._value.setStyleSheet("")
+        self._unit.setText(unit)
+        fm = QFontMetrics(self._sub.font())
+        avail = max(60, self.width() - 20)
+        self._sub.setText(fm.elidedText(sub, Qt.ElideMiddle, avail))
+        self.bar.set_value(frac, color, animate)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(255, 255, 255, 0x0D), 1))
+        painter.setBrush(QColor(255, 255, 255, 0x0F))
+        painter.drawRoundedRect(rect, 9, 9)
+        painter.end()
 
 
 def make_app_icon(size: int = 256) -> QIcon:
@@ -755,11 +1136,13 @@ def make_app_icon(size: int = 256) -> QIcon:
     pix.fill(Qt.transparent)
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.Antialiasing)
-    painter.setBrush(QColor("#FF6B9D"))
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0, QColor(EMERALD))
+    grad.setColorAt(1, QColor(CYAN))
+    painter.setBrush(grad)
     painter.setPen(Qt.NoPen)
     painter.drawRoundedRect(QRect(8, 8, size - 16, size - 16), size * 0.28, size * 0.28)
-    painter.setBrush(QColor("#FFFFFF"))
-    # 简化的“山与太阳”图形
+    painter.setBrush(QColor(INK))
     path = QPainterPath()
     path.moveTo(size * 0.16, size * 0.72)
     path.lineTo(size * 0.42, size * 0.40)
@@ -774,6 +1157,21 @@ def make_app_icon(size: int = 256) -> QIcon:
 
 
 # ---------------------------------------------------------------- 主窗口
+class DarkDialogFilter(QObject):
+    """给 QMessageBox 等 Qt 对话框补深色原生标题栏。"""
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Show and isinstance(obj, QMessageBox):
+            try:
+                value = ctypes.c_int(1)
+                dwmapi.DwmSetWindowAttribute(
+                    wt.HWND(int(obj.winId())), 20, ctypes.byref(value), 4
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
 class MainWindow(QWidget):
     def __init__(self, cfg: dict, overlays: OverlayManager, watcher: PrivacyWatcher):
         super().__init__(None)
@@ -786,171 +1184,151 @@ class MainWindow(QWidget):
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
-        avail = QGuiApplication.primaryScreen().availableGeometry()
-        width = max(660, min(780, avail.width() - 80))
-        height = max(540, min(620, avail.height() - 80))
-        self.setMinimumSize(660, 540)
-        self.resize(width, height)
-        self.setStyleSheet(STYLE)
-        self.move(
-            avail.x() + (avail.width() - width) // 2,
-            avail.y() + (avail.height() - height) // 2,
+        self.setWindowFlags(
+            Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint
         )
+        self._acrylic = False
+        self._chrome_done = False
+        self._drag_pos = None
+        QApplication.instance().setStyleSheet(STYLE)
+        self._dlg_filter = DarkDialogFilter(self)
+        QApplication.instance().installEventFilter(self._dlg_filter)
 
         self._build_ui()
         self._load_into_ui()
 
+        self.setFixedSize(340, self.layout().totalSizeHint().height())
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        self.move(
+            avail.x() + (avail.width() - self.width()) // 2,
+            avail.y() + (avail.height() - self.height()) // 2,
+        )
+
         self.overlays.on_click = self._exit_preview
 
         self.watcher.stateChanged.connect(self._on_privacy_state)
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(lambda _s: self._refresh_screen_tile())
+        app.screenRemoved.connect(lambda _s: self._refresh_screen_tile())
 
         self.tray = self._build_tray()
 
     # ------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(26, 22, 26, 20)
-        root.setSpacing(16)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(0)
 
-        header = QHBoxLayout()
-        logo = QLabel()
-        logo.setPixmap(make_app_icon(44).pixmap(44, 44))
-        logo.setFixedSize(44, 44)
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        title = QLabel("UU 自定义屏保")
-        title.setObjectName("Title")
-        subtitle = QLabel("把 UU远程 的隐私屏保，换成你喜欢的图片")
-        subtitle.setObjectName("Subtitle")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        header.addWidget(logo)
-        header.addSpacing(10)
-        header.addLayout(title_box)
-        header.addStretch(1)
-        self.status_pill = StatusPill()
-        header.addWidget(self.status_pill, 0, Qt.AlignTop)
-        root.addLayout(header)
+        self.title_bar = TitleBar()
+        self.title_bar.min_btn.clicked.connect(self.showMinimized)
+        self.title_bar.close_btn.clicked.connect(self.close)
+        self.status_chip = self.title_bar.chip
+        root.addWidget(self.title_bar)
+        root.addSpacing(9)
 
-        body = QHBoxLayout()
-        body.setSpacing(16)
-
-        left = SectionCard()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(16, 16, 16, 16)
-        left_layout.setSpacing(12)
-        left_title = QLabel("屏保图片")
-        left_title.setObjectName("CardTitle")
-        left_layout.addWidget(left_title)
         self.drop_area = ImageDropArea()
         self.drop_area.clicked.connect(self.choose_image)
         self.drop_area.fileDropped.connect(self.set_image)
-        left_layout.addWidget(self.drop_area)
-        self.image_hint = QLabel("建议使用 1920×1080 以上的横图，显示效果最佳")
-        self.image_hint.setObjectName("Hint")
-        left_layout.addWidget(self.image_hint)
-        body.addWidget(left, 3)
+        root.addWidget(self.drop_area)
+        root.addSpacing(8)
 
-        right_box = QVBoxLayout()
-        right_box.setSpacing(16)
-
-        fit_card = SectionCard()
-        fit_layout = QVBoxLayout(fit_card)
-        fit_layout.setContentsMargins(16, 14, 16, 16)
-        fit_layout.setSpacing(10)
-        fit_title = QLabel("显示方式")
-        fit_title.setObjectName("CardTitle")
-        fit_layout.addWidget(fit_title)
-        seg_row = QHBoxLayout()
-        seg_row.setSpacing(8)
-        self.fit_group = QButtonGroup(self)
-        self.fit_group.setExclusive(True)
-        self.fit_buttons = {}
-        for key, label in (
-            ("cover", "填满裁切"),
-            ("contain", "完整显示"),
-            ("stretch", "拉伸铺满"),
-        ):
-            btn = QPushButton(label)
-            btn.setObjectName("Seg")
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            self.fit_group.addButton(btn)
-            self.fit_buttons[key] = btn
-            seg_row.addWidget(btn)
-            btn.clicked.connect(lambda _c=False, k=key: self.set_fit(k))
-        fit_layout.addLayout(seg_row)
-        right_box.addWidget(fit_card)
-
-        switch_card = SectionCard()
-        switch_layout = QVBoxLayout(switch_card)
-        switch_layout.setContentsMargins(16, 14, 16, 14)
-        switch_layout.setSpacing(12)
-
-        self.enable_box = ToggleSwitch("自动替换隐私屏保")
-        self.enable_box.toggled.connect(self.set_enabled)
-        switch_layout.addWidget(self.enable_box)
-
-        self.autostart_box = ToggleSwitch("开机自动启动")
-        self.autostart_box.toggled.connect(self.set_auto_start)
-        switch_layout.addWidget(self.autostart_box)
-
-        service_row = QHBoxLayout()
-        service_row.setSpacing(8)
-        self.service_label = QLabel("守护组件：检查中…")
-        self.service_label.setObjectName("Hint")
-        service_row.addWidget(self.service_label)
-        service_row.addStretch(1)
-        self.service_btn = QPushButton("安装")
-        self.service_btn.setObjectName("Mini")
-        self.service_btn.setCursor(Qt.PointingHandCursor)
-        self.service_btn.clicked.connect(self.toggle_service)
-        service_row.addWidget(self.service_btn)
-        switch_layout.addLayout(service_row)
-        right_box.addWidget(switch_card)
-
-        tip_card = SectionCard()
-        tip_layout = QVBoxLayout(tip_card)
-        tip_layout.setContentsMargins(16, 14, 16, 14)
-        tip_layout.setSpacing(6)
-        tip_title = QLabel("使用小贴士")
-        tip_title.setObjectName("CardTitle")
-        tip_layout.addWidget(tip_title)
-        tip = QLabel(
-            "请在被控端电脑上保持本工具运行。\n"
-            "工具只覆盖本机屏幕，不会出现在远控画面里。\n"
-            "快捷键 Ctrl+Alt+S 可手动显示 / 隐藏。"
-        )
-        tip.setObjectName("Hint")
-        tip.setWordWrap(True)
-        tip_layout.addWidget(tip)
-        right_box.addWidget(tip_card)
-        right_box.addStretch(1)
-
-        body.addLayout(right_box, 2)
-        root.addLayout(body, 1)
-
-        footer = QHBoxLayout()
-        self.footer_hint = QLabel("")
-        self.footer_hint.setObjectName("Hint")
-        footer.addWidget(self.footer_hint)
-        footer.addStretch(1)
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        self.pick_btn = QPushButton("选择图片")
+        self.pick_btn.setObjectName("PrimaryBtn")
+        self.pick_btn.setFixedHeight(28)
+        self.pick_btn.setCursor(Qt.PointingHandCursor)
+        self.pick_btn.clicked.connect(self.choose_image)
+        actions.addWidget(self.pick_btn, 1)
         self.black_btn = QPushButton("纯黑背景")
-        self.black_btn.setObjectName("Secondary")
+        self.black_btn.setObjectName("GhostBtn")
+        self.black_btn.setFixedHeight(28)
         self.black_btn.setCursor(Qt.PointingHandCursor)
         self.black_btn.setToolTip("一键使用纯黑图片，不需要自己找图")
         self.black_btn.clicked.connect(self.use_black_preset)
+        actions.addWidget(self.black_btn)
         self.preview_btn = QPushButton("预览")
-        self.preview_btn.setObjectName("Secondary")
+        self.preview_btn.setObjectName("GhostBtn")
+        self.preview_btn.setFixedHeight(28)
         self.preview_btn.setCursor(Qt.PointingHandCursor)
+        self.preview_btn.setToolTip("全屏预览效果，点击屏幕退出")
         self.preview_btn.clicked.connect(self.preview)
-        self.pick_btn = QPushButton("选择图片")
-        self.pick_btn.setObjectName("Primary")
-        self.pick_btn.setCursor(Qt.PointingHandCursor)
-        self.pick_btn.clicked.connect(self.choose_image)
-        footer.addWidget(self.black_btn)
-        footer.addWidget(self.preview_btn)
-        footer.addWidget(self.pick_btn)
+        actions.addWidget(self.preview_btn)
+        root.addLayout(actions)
+        root.addSpacing(10)
+
+        fit_head = QHBoxLayout()
+        fit_title = QLabel("显示方式")
+        fit_title.setObjectName("SecLabel")
+        fit_head.addWidget(fit_title)
+        fit_head.addStretch(1)
+        self.fit_desc = QLabel("")
+        self.fit_desc.setObjectName("SecDim")
+        fit_head.addWidget(self.fit_desc)
+        root.addLayout(fit_head)
+        root.addSpacing(6)
+        self.seg = SegControl(FIT_ITEMS)
+        self.seg.currentChanged.connect(self.set_fit)
+        root.addWidget(self.seg)
+        root.addSpacing(10)
+
+        tiles = QGridLayout()
+        tiles.setSpacing(6)
+        self.tile_state = MetricTile("替换状态")
+        self.tile_guard = MetricTile("守护组件")
+        self.tile_image = MetricTile("屏保图片")
+        self.tile_screen = MetricTile("显示器")
+        tiles.addWidget(self.tile_state, 0, 0)
+        tiles.addWidget(self.tile_guard, 0, 1)
+        tiles.addWidget(self.tile_image, 1, 0)
+        tiles.addWidget(self.tile_screen, 1, 1)
+        root.addLayout(tiles)
+        root.addSpacing(10)
+
+        enable_row = QHBoxLayout()
+        enable_label = QLabel("自动替换隐私屏保")
+        enable_label.setObjectName("RowLabel")
+        enable_row.addWidget(enable_label)
+        enable_row.addStretch(1)
+        self.enable_box = MiniSwitch()
+        self.enable_box.toggled.connect(self.set_enabled)
+        enable_row.addWidget(self.enable_box)
+        root.addLayout(enable_row)
+        root.addSpacing(6)
+
+        auto_row = QHBoxLayout()
+        auto_label = QLabel("开机自启")
+        auto_label.setObjectName("RowLabel")
+        auto_row.addWidget(auto_label)
+        auto_row.addStretch(1)
+        self.autostart_box = MiniSwitch()
+        self.autostart_box.toggled.connect(self.set_auto_start)
+        auto_row.addWidget(self.autostart_box)
+        root.addLayout(auto_row)
+        root.addSpacing(8)
+
+        service_row = QHBoxLayout()
+        service_label = QLabel("守护组件（SYSTEM 权限）")
+        service_label.setObjectName("RowLabel")
+        service_row.addWidget(service_label)
+        service_row.addStretch(1)
+        self.service_btn = QPushButton("安装")
+        self.service_btn.setObjectName("MiniBtn")
+        self.service_btn.setFixedHeight(22)
+        self.service_btn.setCursor(Qt.PointingHandCursor)
+        self.service_btn.clicked.connect(self.toggle_service)
+        service_row.addWidget(self.service_btn)
+        root.addLayout(service_row)
+        root.addSpacing(8)
+
+        footer = QHBoxLayout()
+        hotkey_hint = QLabel("Ctrl+Alt+S 手动显示 / 隐藏")
+        hotkey_hint.setObjectName("FootHint")
+        footer.addWidget(hotkey_hint)
+        footer.addStretch(1)
+        version = QLabel(f"v{VERSION}")
+        version.setObjectName("FootHint")
+        footer.addWidget(version)
         root.addLayout(footer)
 
     def _build_tray(self) -> QSystemTrayIcon | None:
@@ -993,15 +1371,15 @@ class MainWindow(QWidget):
 
     def _load_into_ui(self) -> None:
         self.drop_area.set_image(self.cfg.get("image", ""))
-        self.fit_buttons[self.cfg.get("fit", "cover")].setChecked(True)
-        self.enable_box.blockSignals(True)
-        self.enable_box.setChecked(bool(self.cfg.get("enabled", True)))
-        self.enable_box.blockSignals(False)
-        self.autostart_box.blockSignals(True)
-        self.autostart_box.setChecked(auto_start_enabled())
-        self.autostart_box.blockSignals(False)
+        self.seg.set_current(self.cfg.get("fit", "cover"), animate=False)
+        self.fit_desc.setText(
+            next(d for k, _l, _c, d in FIT_ITEMS if k == self.seg.current())
+        )
+        self.enable_box.sync(bool(self.cfg.get("enabled", True)))
+        self.autostart_box.sync(auto_start_enabled())
         self._service_installed = False
         self.refresh_service_status()
+        self._refresh_screen_tile()
         self._refresh_status()
         self._update_footer()
 
@@ -1041,7 +1419,8 @@ class MainWindow(QWidget):
     def set_fit(self, key: str) -> None:
         self.cfg["fit"] = key
         save_config(self.cfg)
-        self.fit_buttons[key].setChecked(True)
+        self.seg.set_current(key)
+        self.fit_desc.setText(next(d for k, _l, _c, d in FIT_ITEMS if k == key))
         self.overlays.set_image(self.cfg.get("image", ""), key)
         if self.overlays.visible:
             self.overlays.refresh()
@@ -1121,25 +1500,56 @@ class MainWindow(QWidget):
 
     def _refresh_status(self) -> None:
         if self.manual_on:
-            self.status_pill.set_state("preview", "手动显示中")
+            chip, color = "手动显示", CYAN
+            value, sub, frac = "手动", "Ctrl+Alt+S 隐藏覆盖", 1.0
         elif self.previewing:
-            self.status_pill.set_state("preview", "预览中（点击屏幕退出）")
+            chip, color = "预览中", CYAN
+            value, sub, frac = "预览中", "点击屏幕退出预览", 1.0
         elif not self.cfg.get("enabled", True):
-            self.status_pill.set_state("paused", "已暂停")
+            chip, color = "已暂停", AMBER
+            value, sub, frac = "已暂停", "UU 将显示默认屏保", 0.35
         elif self.watcher.detected and not self.drop_area.has_image():
-            self.status_pill.set_state("paused", "检测到屏保，请先选图片")
+            chip, color = "缺图片", AMBER
+            value, sub, frac = "缺图片", "检测到屏保，请先选图片", 0.35
         elif self.watcher.detected:
-            self.status_pill.set_state("active", "已替换隐私屏保")
+            chip, color = "已替换", EMERALD
+            value, sub, frac = "守护中", "UU 屏保显示你的图片", 1.0
         else:
-            self.status_pill.set_state("idle", "等待隐私屏保…")
+            chip, color = "等待屏保", SLATE
+            value, sub, frac = "等待中", "等待 UU 开启隐私屏保", 0.12
+        self.status_chip.set_state(color, chip)
+        self.tile_state.set_value(
+            value, sub=sub, frac=frac, color=color,
+            value_color="" if color == SLATE else color,
+        )
 
     def _update_footer(self) -> None:
-        if not self.drop_area.has_image():
-            self.footer_hint.setText("还没有选择图片")
-        elif not self.cfg.get("enabled", True):
-            self.footer_hint.setText("自动替换已暂停，UU 将显示默认屏保")
+        path = self.cfg.get("image", "")
+        if self.drop_area.has_image():
+            size = QImageReader(path).size()
+            w, h = size.width(), size.height()
+            self.tile_image.set_value(
+                f"{w}×{h}",
+                sub=Path(path).name if path else "",
+                frac=min(1.0, h / 1080) if h > 0 else 0.0,
+                color=TEAL if h >= 1080 else AMBER,
+            )
         else:
-            self.footer_hint.setText("正在守护：UU 隐私屏保出现时自动替换")
+            self.tile_image.set_value("—", sub="未选择图片", frac=0.0, color=SLATE)
+
+    def _refresh_screen_tile(self) -> None:
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen()
+        g = primary.geometry()
+        scale = round(primary.devicePixelRatio() * 100)
+        self.tile_screen.set_value(
+            str(len(screens)),
+            unit="台",
+            sub=f"主屏 {g.width()}×{g.height()} · {scale}%",
+            frac=min(1.0, len(screens) / 4),
+            color=BLUE,
+            animate=False,
+        )
 
     # ------------------------------ 守护组件
     def _task_installed(self) -> bool:
@@ -1163,10 +1573,16 @@ class MainWindow(QWidget):
         installed = self._task_installed()
         self._service_installed = installed
         if installed:
-            self.service_label.setText("守护组件：已安装（SYSTEM 权限）")
+            self.tile_guard.set_value(
+                "已安装", sub="SYSTEM · 开机计划任务",
+                frac=1.0, color=EMERALD, value_color=EMERALD,
+            )
             self.service_btn.setText("卸载")
         else:
-            self.service_label.setText("守护组件：未安装，无法覆盖 UU 自带屏保")
+            self.tile_guard.set_value(
+                "未安装", sub="需安装才能覆盖 UU 屏保",
+                frac=0.0, color=AMBER, value_color=AMBER,
+            )
             self.service_btn.setText("安装")
 
     def toggle_service(self) -> None:
@@ -1217,17 +1633,49 @@ class MainWindow(QWidget):
     # ------------------------------ 窗口 / 托盘
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        try:
-            hwnd = int(self.winId())
-            value = ctypes.c_int(1)
-            dwmapi = ctypes.windll.dwmapi
-            for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
-                if dwmapi.DwmSetWindowAttribute(
-                    wt.HWND(hwnd), attr, ctypes.byref(value), ctypes.sizeof(value)
-                ) == 0:
-                    break
-        except Exception:  # noqa: BLE001
-            pass
+        if not self._chrome_done:
+            self._chrome_done = True
+            self._acrylic = apply_window_chrome(int(self.winId()))
+            self.update()
+        self._update_footer()
+        self._refresh_screen_tile()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if not self._acrylic:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#14161C"))
+            painter.drawRoundedRect(rect, 8, 8)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 12), 1))
+        painter.drawRoundedRect(rect, 8, 8)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or isinstance(
+                child, (QLabel, TitleBar, StatusChip, MetricTile, ThinBar)
+            ):
+                self._drag_pos = (
+                    event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                )
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
 
     def show_panel(self) -> None:
         self.showNormal()
@@ -1270,59 +1718,70 @@ class MainWindow(QWidget):
 
 
 STYLE = """
-* { font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
-QWidget { background: transparent; color: #E9ECF2; font-size: 13px; }
-QWidget#MainWindow { background: #0E1015; }
-QFrame#Card {
-    background: #161922;
-    border: 1px solid #232837;
-    border-radius: 16px;
+* { font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+QWidget { background: transparent; color: #E2E8F0; font-size: 12px; }
+MainWindow { background: transparent; }
+QLabel#PanelTitle { font-size: 11px; font-weight: 600; color: #B3E2E8F0; }
+QLabel#SecLabel { font-size: 10px; font-weight: 600; color: #80CBD5E1; }
+QLabel#SecDim { font-size: 10px; color: #64748B; }
+QLabel#TileLabel { font-size: 10px; font-weight: 600; color: #80CBD5E1; }
+QLabel#TileValue { font-size: 19px; font-weight: 600; color: #F2FFFFFF; }
+QLabel#TileUnit { font-size: 10px; color: #80CBD5E1; padding-bottom: 3px; }
+QLabel#TileSub { font-size: 10px; color: #8CCBD5E1; }
+QLabel#RowLabel { font-size: 11px; color: #8CCBD5E1; }
+QLabel#FootHint { font-size: 10px; color: #64748B; }
+QPushButton#PrimaryBtn {
+    background: #34D399; color: #11141A; border: none; border-radius: 7px;
+    font-size: 12px; font-weight: 600; padding: 0 14px;
 }
-QLabel#Title { font-size: 20px; font-weight: 700; color: #FFFFFF; }
-QLabel#Subtitle { font-size: 12px; color: #8C94A6; }
-QLabel#CardTitle { font-size: 13px; font-weight: 700; color: #D8DDEA; }
-QLabel#Hint { font-size: 11px; color: #7A8296; line-height: 1.6em; }
-QFrame#DropArea { border-radius: 14px; }
-QLabel#StatusPill {
+QPushButton#PrimaryBtn:hover { background: #4ADFAC; }
+QPushButton#PrimaryBtn:pressed { background: #2BB583; }
+QPushButton#GhostBtn {
+    background: #12FFFFFF; color: #A6E2E8F0; border: none; border-radius: 7px;
+    font-size: 12px; font-weight: 600; padding: 0 12px;
+}
+QPushButton#GhostBtn:hover { background: #1AFFFFFF; color: #E2E8F0; }
+QPushButton#GhostBtn:pressed { background: #0DFFFFFF; }
+QPushButton#MiniBtn {
+    background: #12FFFFFF; color: #E2E8F0; border: none; border-radius: 6px;
+    font-size: 10px; font-weight: 600; padding: 0 10px;
+}
+QPushButton#MiniBtn:hover { background: #1AFFFFFF; }
+QPushButton#MiniBtn:pressed { background: #0DFFFFFF; }
+QPushButton#WinBtn {
+    background: transparent; color: #A6E2E8F0; border: none; border-radius: 6px;
     font-size: 11px;
-    padding: 5px 12px;
-    border-radius: 11px;
-    background: #1D2130;
-    color: #98A1B4;
 }
-QLabel#StatusPill[state="active"] { background: rgba(76, 217, 100, 0.12); color: #4CD964; }
-QLabel#StatusPill[state="preview"] { background: rgba(255, 107, 157, 0.14); color: #FF7EA8; }
-QLabel#StatusPill[state="paused"] { background: rgba(255, 159, 67, 0.12); color: #FFA94D; }
-QPushButton#Primary {
-    background: #FF6B9D; color: #FFFFFF; border: none; border-radius: 10px;
-    padding: 9px 22px; font-weight: 700; font-size: 13px;
+QPushButton#WinBtn:hover { background: #1AFFFFFF; color: #FFFFFF; }
+QPushButton#WinCloseBtn {
+    background: transparent; color: #A6E2E8F0; border: none; border-radius: 6px;
+    font-size: 10px;
 }
-QPushButton#Primary:hover { background: #FF85AF; }
-QPushButton#Primary:pressed { background: #E85B8D; }
-QPushButton#Secondary {
-    background: #1D2130; color: #E9ECF2; border: 1px solid #2C3245;
-    border-radius: 10px; padding: 9px 18px; font-size: 13px;
+QPushButton#WinCloseBtn:hover { background: #F87171; color: #FFFFFF; }
+QPushButton#SegBtn {
+    background: transparent; border: none; border-radius: 7px;
+    color: #A6E2E8F0; font-size: 12px; font-weight: 600;
 }
-QPushButton#Secondary:hover { background: #242A3B; border-color: #3A4257; }
-QPushButton#Seg {
-    background: #1D2130; color: #98A1B4; border: 1px solid #2A3042;
-    border-radius: 9px; padding: 7px 0; font-size: 12px;
-}
-QPushButton#Seg:hover { color: #D8DDEA; }
-QPushButton#Seg:checked {
-    background: rgba(255, 107, 157, 0.16); color: #FF7EA8;
-    border: 1px solid rgba(255, 107, 157, 0.55); font-weight: 700;
-}
-QPushButton#Mini {
-    background: #232837; color: #E9ECF2; border: 1px solid #2C3245;
-    border-radius: 8px; padding: 4px 12px; font-size: 11px;
-}
-QPushButton#Mini:hover { background: #2C3245; border-color: #3A4257; }
+QPushButton#SegBtn:hover { background: #12FFFFFF; }
+QPushButton#SegBtn:checked { color: #11141A; }
+QPushButton#SegBtn:checked:hover { background: #12FFFFFF; }
 QMenu {
-    background: #1A1E29; border: 1px solid #2A3042; border-radius: 10px; padding: 6px;
+    background: #161922; border: 1px solid #262B36; border-radius: 8px; padding: 5px;
 }
-QMenu::item { padding: 7px 22px; border-radius: 6px; color: #D8DDEA; }
-QMenu::item:selected { background: #262C3D; }
+QMenu::item { padding: 6px 20px; border-radius: 5px; color: #D8DDEA; font-size: 12px; }
+QMenu::item:selected { background: #232837; }
+QMenu::separator { height: 1px; background: #262B36; margin: 4px 6px; }
+QMessageBox { background: #161922; }
+QMessageBox QLabel { color: #E2E8F0; font-size: 12px; }
+QMessageBox QPushButton {
+    background: #12FFFFFF; color: #E2E8F0; border: none; border-radius: 7px;
+    padding: 6px 18px; font-size: 12px; font-weight: 600;
+}
+QMessageBox QPushButton:hover { background: #1AFFFFFF; }
+QToolTip {
+    background: #161922; color: #E2E8F0; border: 1px solid #262B36;
+    padding: 4px 8px; font-size: 11px;
+}
 """
 
 
