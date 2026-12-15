@@ -79,7 +79,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "UU 自定义屏保"
 APP_ID = "UUPrivacyScreensaver"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 _data_override = os.environ.get("UU_SCREENSAVER_DATA_DIR")
 CONFIG_DIR = (
@@ -163,6 +163,7 @@ DEFAULT_CONFIG = {
     "fit": "cover",  # cover / contain / stretch
     "enabled": True,
     "auto_start": False,
+    "last_dir": "",
 }
 
 # ---------------------------------------------------------------- Win32 API
@@ -1386,10 +1387,21 @@ class MainWindow(QWidget):
     # ------------------------------ 行为
     def choose_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择屏保图片", str(Path.home()), IMAGE_FILTER
+            self, "选择屏保图片", str(self._pick_start_dir()), IMAGE_FILTER
         )
         if path:
             self.set_image(path)
+
+    def _pick_start_dir(self) -> Path:
+        image = self.cfg.get("image", "")
+        if image and Path(image) != CONFIG_DIR / "black.png":
+            folder = Path(image).parent
+            if folder.is_dir():
+                return folder
+        last = self.cfg.get("last_dir", "")
+        if last and Path(last).is_dir():
+            return Path(last)
+        return Path.home()
 
     def use_black_preset(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1408,6 +1420,7 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, APP_NAME, "这张图片无法读取，请换一张试试。")
             return
         self.cfg["image"] = path
+        self.cfg["last_dir"] = str(Path(path).parent)
         save_config(self.cfg)
         self.drop_area.set_image(path)
         self.overlays.set_image(path, self.cfg["fit"])
