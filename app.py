@@ -34,7 +34,7 @@ from PySide6.QtCore import (
     Property,
     QEvent,
     QObject,
-    QPoint,
+    QPointF,
     QPropertyAnimation,
     QRect,
     QRectF,
@@ -79,7 +79,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "UU 自定义屏保"
 APP_ID = "UUPrivacyScreensaver"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 _data_override = os.environ.get("UU_SCREENSAVER_DATA_DIR")
 CONFIG_DIR = (
@@ -1132,27 +1132,80 @@ class MetricTile(QFrame):
         painter.end()
 
 
+def _icon_glyph(painter: QPainter, box: QRectF, fill: QColor, sun: QColor) -> None:
+    w, h = box.width(), box.height()
+
+    def pt(a: float, b: float) -> QPointF:
+        return QPointF(box.left() + w * a, box.top() + h * b)
+
+    path = QPainterPath()
+    path.moveTo(pt(0.00, 1.00))
+    path.lineTo(pt(0.34, 0.16))
+    path.lineTo(pt(0.56, 0.62))
+    path.lineTo(pt(0.70, 0.40))
+    path.lineTo(pt(1.00, 1.00))
+    path.closeSubpath()
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(fill)
+    painter.drawPath(path)
+    painter.setBrush(sun)
+    radius = w * 0.095
+    painter.drawEllipse(pt(0.77, 0.20), radius, radius)
+
+
 def make_app_icon(size: int = 256) -> QIcon:
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.Antialiasing)
-    grad = QLinearGradient(0, 0, size, size)
-    grad.setColorAt(0, QColor(EMERALD))
-    grad.setColorAt(1, QColor(CYAN))
-    painter.setBrush(grad)
     painter.setPen(Qt.NoPen)
-    painter.drawRoundedRect(QRect(8, 8, size - 16, size - 16), size * 0.28, size * 0.28)
-    painter.setBrush(QColor(INK))
-    path = QPainterPath()
-    path.moveTo(size * 0.16, size * 0.72)
-    path.lineTo(size * 0.42, size * 0.40)
-    path.lineTo(size * 0.58, size * 0.58)
-    path.lineTo(size * 0.70, size * 0.44)
-    path.lineTo(size * 0.86, size * 0.72)
-    path.closeSubpath()
-    painter.drawPath(path)
-    painter.drawEllipse(QPoint(int(size * 0.72), int(size * 0.30)), size * 0.08, size * 0.08)
+
+    painter.save()
+    painter.translate(size * 0.5, size * 0.5)
+    painter.rotate(-10)
+    painter.translate(-size * 0.5, -size * 0.5)
+    back = QRectF(size * 0.08, size * 0.12, size * 0.66, size * 0.66)
+    back_grad = QLinearGradient(back.topLeft(), back.bottomRight())
+    back_grad.setColorAt(0, QColor("#0E7490"))
+    back_grad.setColorAt(1, QColor("#134E4A"))
+    painter.setBrush(back_grad)
+    painter.drawRoundedRect(back, size * 0.12, size * 0.12)
+    back_pen = QPen(QColor(255, 255, 255, 80))
+    back_pen.setWidthF(max(1.0, size * 0.014))
+    painter.setPen(back_pen)
+    painter.setBrush(Qt.NoBrush)
+    inset = size * 0.008
+    back_inner = back.adjusted(inset, inset, -inset, -inset)
+    painter.drawRoundedRect(back_inner, back_inner.width() * 0.18, back_inner.width() * 0.18)
+    painter.restore()
+
+    front = QRectF(size * 0.26, size * 0.26, size * 0.68, size * 0.68)
+    if size >= 32:
+        halo = size * 0.016
+        halo_rect = front.adjusted(-halo, -halo * 0.4, halo, halo * 1.6)
+        painter.setBrush(QColor(4, 20, 30, 70))
+        painter.drawRoundedRect(halo_rect, halo_rect.width() * 0.19, halo_rect.width() * 0.19)
+    front_grad = QLinearGradient(front.topLeft(), front.bottomRight())
+    front_grad.setColorAt(0.0, QColor("#6EE7B7"))
+    front_grad.setColorAt(0.45, QColor(EMERALD))
+    front_grad.setColorAt(1.0, QColor("#0891B2"))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(front_grad)
+    painter.drawRoundedRect(front, front.width() * 0.19, front.width() * 0.19)
+    if size >= 32:
+        front_pen = QPen(QColor(255, 255, 255, 150))
+        front_pen.setWidthF(max(1.0, size * 0.014))
+        painter.setPen(front_pen)
+        painter.setBrush(Qt.NoBrush)
+        front_inner = front.adjusted(inset, inset, -inset, -inset)
+        painter.drawRoundedRect(front_inner, front_inner.width() * 0.19, front_inner.width() * 0.19)
+    box = QRectF(
+        front.left() + front.width() * 0.18,
+        front.top() + front.height() * 0.26,
+        front.width() * 0.64,
+        front.height() * 0.50,
+    )
+    _icon_glyph(painter, box, QColor(255, 255, 255), QColor(255, 255, 255, 225))
     painter.end()
     return QIcon(pix)
 
