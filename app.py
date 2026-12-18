@@ -106,6 +106,9 @@ try {
         Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like 'C:\Program Files\UU自定义屏保\*' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 1200
+    Get-CimInstance Win32_Process -Filter "Name='UU自定义屏保.exe'" -Property Name,ProcessId,ExecutablePath -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like 'C:\Program Files\UU自定义屏保\*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $src = '__EXE__'
     $destDir = 'C:\Program Files\UU自定义屏保'
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
@@ -142,6 +145,9 @@ Get-CimInstance Win32_Process -Filter "Name='UU自定义屏保.exe'" -Property N
     Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like 'C:\Program Files\UU自定义屏保\*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
+Get-CimInstance Win32_Process -Filter "Name='UU自定义屏保.exe'" -Property Name,ProcessId,ExecutablePath -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like 'C:\Program Files\UU自定义屏保\*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item 'C:\Program Files\UU自定义屏保' -Recurse -Force -ErrorAction SilentlyContinue
 """
 

@@ -176,6 +176,10 @@ user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ct
 user32.SetWindowPos.restype = wt.BOOL
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.GetWindowRect.restype = wt.BOOL
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateMutexW.restype = wt.HANDLE
 user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
 user32.SetWindowDisplayAffinity.restype = wt.BOOL
 user32.CreateWindowExW.restype = wt.HWND
@@ -584,6 +588,7 @@ class Agent:
         self.monitors: list[tuple[int, int, int, int]] = []
         self.privacy = 0
         self.last_render_key = None
+        self.moved: dict[int, tuple[int, int, int, int]] = {}
 
     def reload_config(self) -> None:
         if not CONFIG_PATH.exists():
@@ -644,6 +649,21 @@ class Agent:
                 overlay.set_band(band)
             # 覆盖层无法进入 UU 所在层级时，把 UU 窗口挪出屏幕
             if band > 1:
+                if privacy not in self.moved:
+                    rect = wt.RECT()
+                    if user32.GetWindowRect(privacy, ctypes.byref(rect)):
+                        if rect.left > -5000:
+                            self.moved[privacy] = (rect.left, rect.top, rect.right, rect.bottom)
+                        else:
+                            # 已被上一个代理挪走：按窗口尺寸匹配显示器推断原位
+                            w = rect.right - rect.left
+                            h = rect.bottom - rect.top
+                            ox, oy = 0, 0
+                            for x1, y1, x2, y2 in get_monitors():
+                                if (x2 - x1, y2 - y1) == (w, h):
+                                    ox, oy = x1, y1
+                                    break
+                            self.moved[privacy] = (ox, oy, ox + w, oy + h)
                 push_off_screen(privacy)
             all_owned = True
             for overlay in self.overlays:
@@ -656,7 +676,19 @@ class Agent:
         else:
             if self.overlays:
                 log.info("撤下覆盖层")
+            self._restore_moved()
             self._destroy_overlays()
+
+    def _restore_moved(self) -> None:
+        """撤下覆盖层时把被挪走的 UU 窗口放回原位，避免隐私屏保失效残留。"""
+        for hwnd, (left, top, _right, _bottom) in list(self.moved.items()):
+            if user32.IsWindow(hwnd):
+                user32.SetWindowPos(
+                    hwnd, None, left, top, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                log.info("已恢复 UU 隐私窗口位置 hwnd=%s", hwnd)
+            del self.moved[hwnd]
 
     def run(self) -> None:
         log.info("守护代理启动 pid=%s session=%s", os.getpid(), kernel32.WTSGetActiveConsoleSessionId())
@@ -742,6 +774,10 @@ def spawn_agent_in_session(session: int) -> PROCESS_INFORMATION | None:
 
 def run_launcher() -> int:
     setup_logging("launcher")
+    kernel32.CreateMutexW(None, False, "UU_CUSTOM_SCREENSAVER_LAUNCHER")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        log.info("启动器已在运行，退出重复实例")
+        return 0
     enable_privileges(
         ["SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeImpersonatePrivilege"]
     )
@@ -802,6 +838,10 @@ def is_system() -> bool:
 
 def run_agent() -> int:
     setup_logging("agent")
+    kernel32.CreateMutexW(None, False, "UU_CUSTOM_SCREENSAVER_AGENT")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        log.info("守护代理已在运行，退出重复实例")
+        return 0
     try:
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:  # noqa: BLE001
