@@ -15,6 +15,7 @@ import ctypes.wintypes as wt
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -36,7 +37,9 @@ PRIVACY_WINDOW_TITLES = (
     "GameViewerPrivacyMonitorWindowName",
 )
 
-DEFAULT_CONFIG = {"image": "", "fit": "cover", "enabled": True}
+DEFAULT_CONFIG = {"image": "", "fit": "cover", "enabled": True, "dim_level": 10}
+DIM_STATE_PATH = CONFIG_DIR / "brightness_state.json"
+CREATE_NO_WINDOW = 0x08000000
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -437,6 +440,71 @@ def render_image(path: str, size: tuple[int, int], fit: str) -> bytes | None:
     return Image.merge("RGBA", (b, g, r, a)).tobytes()
 
 
+# ---------------------------------------------------------------- 屏幕亮度（WMI）
+def _run_ps(script: str, timeout: float = 10.0) -> str | None:
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, errors="ignore",
+            timeout=timeout, creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("亮度命令异常: %s", exc)
+        return None
+    if result.returncode != 0:
+        log.warning("亮度命令失败 rc=%s %s", result.returncode, (result.stderr or "").strip()[:200])
+        return None
+    return (result.stdout or "").strip()
+
+
+def get_brightness() -> int | None:
+    out = _run_ps(
+        "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness"
+        " | Select-Object -First 1"
+    )
+    if not out:
+        return None
+    try:
+        return int(out.splitlines()[-1].strip())
+    except (ValueError, IndexError):
+        return None
+
+
+def set_brightness(level: int) -> bool:
+    level = max(0, min(100, int(level)))
+    script = (
+        "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | "
+        "ForEach-Object { Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness "
+        f"-Arguments @{{Timeout=1; Brightness={level}}} | Out-Null }}; 'OK'"
+    )
+    out = _run_ps(script)
+    return bool(out) and "OK" in out
+
+
+def _save_dim_state(original: int) -> None:
+    try:
+        DIM_STATE_PATH.write_text(json.dumps({"original": original}), encoding="utf-8")
+    except OSError as exc:
+        log.warning("保存亮度状态失败: %s", exc)
+
+
+def _load_dim_state() -> int | None:
+    try:
+        if DIM_STATE_PATH.exists():
+            data = json.loads(DIM_STATE_PATH.read_text(encoding="utf-8"))
+            return int(data.get("original"))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _clear_dim_state() -> None:
+    try:
+        DIM_STATE_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class OverlayWindow:
     def __init__(self, rect: tuple[int, int, int, int]):
         self.rect = rect
@@ -589,6 +657,10 @@ class Agent:
         self.privacy = 0
         self.last_render_key = None
         self.moved: dict[int, tuple[int, int, int, int]] = {}
+        self.dim_active = False
+        self.dim_original: int | None = None
+        self.dim_applied: int | None = None
+        self.dim_failed = False
 
     def reload_config(self) -> None:
         if not CONFIG_PATH.exists():
@@ -642,6 +714,12 @@ class Agent:
             log.info("隐私窗口 %s hwnd=%s", "出现" if privacy else "消失", privacy)
         enabled = bool(self.cfg.get("enabled", True))
         has_image = bool(self.cfg.get("image")) and Path(self.cfg.get("image", "")).exists()
+        is_black = False
+        if has_image:
+            try:
+                is_black = Path(self.cfg.get("image", "")).resolve() == (CONFIG_DIR / "black.png").resolve()
+            except OSError:
+                is_black = False
         if privacy and enabled and has_image:
             self._ensure_overlays()
             band = window_band(privacy)
@@ -678,6 +756,54 @@ class Agent:
                 log.info("撤下覆盖层")
             self._restore_moved()
             self._destroy_overlays()
+        self._update_brightness(bool(privacy and enabled and has_image and is_black))
+
+    def _update_brightness(self, want_dim: bool) -> None:
+        """仅在使用纯黑背景预设且被控时调暗屏幕，退出后恢复原亮度。"""
+        level = max(0, min(50, int(self.cfg.get("dim_level", 10) or 0)))
+        if want_dim:
+            if self.dim_active:
+                if self.dim_applied != level and set_brightness(level):
+                    self.dim_applied = level
+                    log.info("更新屏幕亮度 %s%%", level)
+                return
+            if self.dim_failed:
+                return
+            original = _load_dim_state()
+            if original is None:
+                original = get_brightness()
+            if original is None:
+                self.dim_failed = True
+                log.warning("读取屏幕亮度失败，跳过自动调暗")
+                return
+            _save_dim_state(original)
+            if set_brightness(level):
+                self.dim_active = True
+                self.dim_original = original
+                self.dim_applied = level
+                log.info("已调暗屏幕亮度 %s -> %s", original, level)
+            else:
+                _clear_dim_state()
+                self.dim_failed = True
+                log.warning("设置屏幕亮度失败")
+            return
+        if self.dim_active:
+            original = self.dim_original
+            if original is None:
+                original = _load_dim_state()
+            if original is not None and set_brightness(original):
+                log.info("已恢复屏幕亮度 %s", original)
+            self.dim_active = False
+            self.dim_original = None
+            self.dim_applied = None
+            _clear_dim_state()
+        else:
+            leftover = _load_dim_state()
+            if leftover is not None:
+                if set_brightness(leftover):
+                    log.info("恢复上次遗留的屏幕亮度 %s", leftover)
+                _clear_dim_state()
+        self.dim_failed = False
 
     def _restore_moved(self) -> None:
         """撤下覆盖层时把被挪走的 UU 窗口放回原位，避免隐私屏保失效残留。"""

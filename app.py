@@ -72,6 +72,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -79,7 +80,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "UU 自定义屏保"
 APP_ID = "UUPrivacyScreensaver"
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 
 _data_override = os.environ.get("UU_SCREENSAVER_DATA_DIR")
 CONFIG_DIR = (
@@ -170,7 +171,17 @@ DEFAULT_CONFIG = {
     "enabled": True,
     "auto_start": False,
     "last_dir": "",
+    "dim_level": 10,
 }
+
+
+def is_black_preset(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        return Path(path).resolve() == (CONFIG_DIR / "black.png").resolve()
+    except OSError:
+        return False
 
 # ---------------------------------------------------------------- Win32 API
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -1365,6 +1376,31 @@ class MainWindow(QWidget):
         self.autostart_box.toggled.connect(self.set_auto_start)
         auto_row.addWidget(self.autostart_box)
         root.addLayout(auto_row)
+        root.addSpacing(6)
+
+        self._dim_save_timer = QTimer(self)
+        self._dim_save_timer.setSingleShot(True)
+        self._dim_save_timer.setInterval(350)
+        self._dim_save_timer.timeout.connect(self._save_dim_level)
+        dim_row = QHBoxLayout()
+        dim_label = QLabel("被控时调暗屏幕")
+        dim_label.setObjectName("RowLabel")
+        dim_label.setToolTip("仅在使用「纯黑背景」预设时生效；退出被控后自动恢复原亮度")
+        dim_row.addWidget(dim_label)
+        self.dim_slider = QSlider(Qt.Horizontal)
+        self.dim_slider.setRange(0, 50)
+        self.dim_slider.setSingleStep(5)
+        self.dim_slider.setPageStep(10)
+        self.dim_slider.setFixedHeight(18)
+        self.dim_slider.setCursor(Qt.PointingHandCursor)
+        self.dim_slider.valueChanged.connect(self._on_dim_slider_changed)
+        dim_row.addWidget(self.dim_slider, 1)
+        self.dim_value = QLabel("10%")
+        self.dim_value.setObjectName("RowLabel")
+        self.dim_value.setFixedWidth(34)
+        self.dim_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        dim_row.addWidget(self.dim_value)
+        root.addLayout(dim_row)
         root.addSpacing(8)
 
         service_row = QHBoxLayout()
@@ -1437,6 +1473,10 @@ class MainWindow(QWidget):
         )
         self.enable_box.sync(bool(self.cfg.get("enabled", True)))
         self.autostart_box.sync(auto_start_enabled())
+        self.dim_slider.blockSignals(True)
+        self.dim_slider.setValue(max(0, min(50, int(self.cfg.get("dim_level", 10) or 0))))
+        self.dim_slider.blockSignals(False)
+        self._update_dim_controls()
         self._service_installed = False
         self.refresh_service_status()
         self._refresh_screen_tile()
@@ -1483,6 +1523,7 @@ class MainWindow(QWidget):
         save_config(self.cfg)
         self.drop_area.set_image(path)
         self.overlays.set_image(path, self.cfg["fit"])
+        self._update_dim_controls()
         self._refresh_status()
         self._update_footer()
         if self.overlays.visible:
@@ -1517,6 +1558,22 @@ class MainWindow(QWidget):
             return
         self.cfg["auto_start"] = bool(enabled)
         save_config(self.cfg)
+
+    def _on_dim_slider_changed(self, value: int) -> None:
+        self._update_dim_controls()
+        self._dim_save_timer.start()
+
+    def _save_dim_level(self) -> None:
+        self.cfg["dim_level"] = int(self.dim_slider.value())
+        save_config(self.cfg)
+
+    def _update_dim_controls(self) -> None:
+        black = is_black_preset(self.cfg.get("image", ""))
+        self.dim_slider.setEnabled(black)
+        self.dim_value.setText(f"{self.dim_slider.value()}%" if black else "—")
+        self.dim_slider.setToolTip(
+            "被控时的屏幕亮度（仅纯黑背景生效）" if black else "仅在使用「纯黑背景」预设时生效"
+        )
 
     def preview(self) -> None:
         if not self.drop_area.has_image():
@@ -1830,6 +1887,14 @@ QPushButton#WinCloseBtn {
     font-size: 10px;
 }
 QPushButton#WinCloseBtn:hover { background: #F87171; color: #FFFFFF; }
+QSlider::groove:horizontal { height: 4px; background: #1FFFFFFF; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #34D399; border-radius: 2px; }
+QSlider::sub-page:horizontal:disabled { background: #334155; }
+QSlider::handle:horizontal {
+    width: 12px; height: 12px; margin: -4px 0; border-radius: 6px;
+    background: #E2E8F0;
+}
+QSlider::handle:horizontal:disabled { background: #64748B; }
 QPushButton#SegBtn {
     background: transparent; border: none; border-radius: 7px;
     color: #A6E2E8F0; font-size: 12px; font-weight: 600;
